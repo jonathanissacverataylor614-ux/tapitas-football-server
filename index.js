@@ -1,137 +1,154 @@
-
 const express = require("express");
 const crypto = require("crypto");
 
 const app = express();
-app.use(express.json({ limit: "100kb" }));
+
+app.use(express.json({ limit: "2mb" }));
 
 const PORT = process.env.PORT || 3000;
 
 const users = new Map();
-const rooms = new Map();
 const tokens = new Map();
+const rooms = new Map();
 
-function id() {
-    return crypto.randomBytes(16).toString("hex");
+function makeId() {
+    return crypto.randomBytes(6).toString("hex");
 }
 
-function cleanName(name) {
-    return String(name || "").trim().replace(/\s+/g, " ");
+function makeToken() {
+    return crypto.randomBytes(32).toString("hex");
+}
+
+function sendError(res, status, message) {
+    return res.status(status).json({
+        success: false,
+        message
+    });
 }
 
 function getUser(req) {
     const token = req.headers.authorization;
-    const userId = tokens.get(token);
-    return userId ? users.get(userId) : null;
+    if (!token) return null;
+    return tokens.get(token) || null;
+}
+
+function requireUser(req, res, next) {
+    const user = getUser(req);
+
+    if (!user) {
+        return sendError(res, 401, "Debes registrarte primero");
+    }
+
+    user.lastSeen = Date.now();
+    req.user = user;
+    next();
 }
 
 function publicRoom(room) {
     return {
         id: room.id,
         name: room.name,
-        creator: room.creatorName,
+        creator: room.creator,
         players: room.players.length,
         maxPlayers: 2,
+        private: room.private,
         status: room.status
     };
 }
 
-function roomFor(user) {
-    return user && user.room ? rooms.get(user.room) : null;
+function deleteUser(user) {
+    if (!user) return;
+
+    tokens.delete(user.token);
+    users.delete(user.name.toLowerCase());
+
+    for (const room of rooms.values()) {
+        room.players = room.players.filter(
+            p => p.token !== user.token
+        );
+
+        if (room.players.length === 0) {
+            rooms.delete(room.id);
+        } else {
+            room.status = "waiting";
+        }
+    }
 }
 
+// Estado del servidor.
 app.get("/", (req, res) => {
     res.json({
-        juego: "Tapitas Football 3D",
-        servidor: "FTIFA",
-        estado: "ONLINE",
-        jugadores: users.size,
-        salas: rooms.size
+        success: true,
+        game: "Tapitas Football 3D",
+        server: "FTIFA",
+        status: "ONLINE",
+        players: users.size,
+        rooms: rooms.size
     });
 });
 
-// REGISTRO Y NOMBRES ÚNICOS
+// Registro.
 app.post("/register", (req, res) => {
-    const name = cleanName(req.body.name);
+    const name = String(req.body.name || "").trim();
 
-    if (name.length < 3 || name.length > 18) {
-        return res.json({
-            success: false,
-            message: "El nombre debe tener entre 3 y 18 caracteres."
-        });
+    if (name.length < 3 || name.length > 20) {
+        return sendError(
+            res, 400,
+            "El nombre debe tener entre 3 y 20 caracteres"
+        );
     }
 
-    const normalized = name.toLowerCase();
+    const key = name.toLowerCase();
 
-    for (const user of users.values()) {
-        if (user.name.toLowerCase() === normalized) {
-            return res.json({
-                success: false,
-                message: "Nombre Ocupado, Elige Otro"
-            });
-        }
+    if (users.has(key)) {
+        return sendError(
+            res, 409,
+            "Nombre Ocupado, Elige Otro"
+        );
     }
 
-    const userId = id();
-    const token = id();
+    const token = makeToken();
 
     const user = {
-        id: userId,
         name,
-        room: null,
+        token,
         team: null,
+        roomId: null,
         ready: false,
         lastSeen: Date.now()
     };
 
-    users.set(userId, user);
-    tokens.set(token, userId);
+    users.set(key, user);
+    tokens.set(token, user);
 
     res.json({
         success: true,
-        token,
-        username: name
+        username: name,
+        token
     });
 });
 
-// CAMBIAR NOMBRE
-app.post("/change-name", (req, res) => {
-    const user = getUser(req);
+// Cambiar nombre.
+app.post("/change-name", requireUser, (req, res) => {
+    const name = String(req.body.name || "").trim();
 
-    if (!user) {
-        return res.status(401).json({
-            success: false,
-            message: "Sesión no válida"
-        });
+    if (name.length < 3 || name.length > 20) {
+        return sendError(res, 400, "Nombre inválido");
     }
 
-    const name = cleanName(req.body.name);
+    const oldKey = req.user.name.toLowerCase();
+    const newKey = name.toLowerCase();
 
-    if (name.length < 3 || name.length > 18) {
-        return res.json({
-            success: false,
-            message: "El nombre debe tener entre 3 y 18 caracteres."
-        });
+    if (oldKey !== newKey && users.has(newKey)) {
+        return sendError(
+            res, 409,
+            "Nombre Ocupado, Elige Otro"
+        );
     }
 
-    const normalized = name.toLowerCase();
-
-    for (const other of users.values()) {
-        if (other.id !== user.id &&
-            other.name.toLowerCase() === normalized) {
-            return res.json({
-                success: false,
-                message: "Nombre Ocupado, Elige Otro"
-            });
-        }
-    }
-
-    user.name = name;
-
-    const room = roomFor(user);
-    if (room && room.creator === user.id) {
-        room.creatorName = name;
-    }
+    users.delete(oldKey);
+    req.user.name = name;
+    users.set(newKey, req.user);
 
     res.json({
         success: true,
@@ -139,12 +156,14 @@ app.post("/change-name", (req, res) => {
     });
 });
 
-// LISTAR SALAS PÚBLICAS
+// Listar salas públicas.
 app.get("/public-rooms", (req, res) => {
     const list = [];
 
     for (const room of rooms.values()) {
-        if (!room.private && room.players.length < 2) {
+        if (!room.private &&
+            room.status === "waiting" &&
+            room.players.length < 2) {
             list.push(publicRoom(room));
         }
     }
@@ -155,211 +174,181 @@ app.get("/public-rooms", (req, res) => {
     });
 });
 
-// CREAR SALA
-app.post("/create-room", (req, res) => {
-    const user = getUser(req);
-
-    if (!user) {
-        return res.status(401).json({
-            success: false,
-            message: "Primero elegí un nombre de usuario."
-        });
+// Crear sala.
+app.post("/create-room", requireUser, (req, res) => {
+    if (req.user.roomId) {
+        return sendError(res, 400, "Ya estás en una sala");
     }
 
-    if (roomFor(user)) {
-        return res.json({
-            success: false,
-            message: "Ya estás en una sala."
-        });
-    }
-
-    const privateRoom = req.body.private === true;
-    const name = cleanName(req.body.name);
+    const isPrivate = req.body.private === true;
+    const name = String(req.body.name || "").trim();
     const password = String(req.body.password || "");
 
-    if (privateRoom && (!name || !password)) {
-        return res.json({
-            success: false,
-            message: "La sala privada necesita nombre y contraseña."
-        });
+    if (isPrivate && (!name || !password)) {
+        return sendError(
+            res, 400,
+            "La sala privada necesita nombre y contraseña"
+        );
     }
 
-    const roomId = id().substring(0, 8).toUpperCase();
-
     const room = {
-        id: roomId,
-        name: privateRoom ? name : "Partida pública",
-        private: privateRoom,
-        password: privateRoom ? password : null,
-        creator: user.id,
-        creatorName: user.name,
-        players: [user.id],
-        teams: {},
-        ready: {},
-        gameState: null,
+        id: makeId(),
+        name: name || req.user.name,
+        creator: req.user.name,
+        password: isPrivate ? password : null,
+        private: isPrivate,
+        players: [],
         status: "waiting",
-        messages: [],
+        gameState: null,
         createdAt: Date.now()
     };
 
-    rooms.set(roomId, room);
-    user.room = roomId;
+    rooms.set(room.id, room);
+
+    room.players.push({
+        token: req.user.token,
+        name: req.user.name,
+        team: null,
+        ready: false
+    });
+
+    req.user.roomId = room.id;
 
     res.json({
         success: true,
-        room: publicRoom(room),
-        roomId
+        room: publicRoom(room)
     });
 });
 
-// UNIRSE A SALA PRIVADA O POR ID
-app.post("/join-room", (req, res) => {
-    const user = getUser(req);
+// Buscar sala privada por nombre.
+app.post("/find-private-room", requireUser, (req, res) => {
+    const name = String(req.body.name || "").trim();
 
-    if (!user) {
-        return res.status(401).json({
-            success: false,
-            message: "Primero elegí un nombre de usuario."
-        });
+    const room = [...rooms.values()].find(r =>
+        r.private &&
+        r.name.toLowerCase() === name.toLowerCase() &&
+        r.players.length < 2
+    );
+
+    if (!room) {
+        return sendError(res, 404, "No se encontró la sala");
     }
 
-    if (roomFor(user)) {
-        return res.json({
-            success: false,
-            message: "Ya estás en una sala."
-        });
+    res.json({
+        success: true,
+        room: publicRoom(room)
+    });
+});
+
+// Entrar a una sala.
+app.post("/join-room", requireUser, (req, res) => {
+    if (req.user.roomId) {
+        return sendError(res, 400, "Ya estás en una sala");
     }
 
-    const roomId = String(req.body.roomId || "")
-        .trim().toUpperCase();
+    const roomId = String(req.body.roomId || "");
+    const password = String(req.body.password || "");
 
     const room = rooms.get(roomId);
 
     if (!room) {
-        return res.json({
-            success: false,
-            message: "La sala no existe."
-        });
-    }
-
-    if (room.private &&
-        room.password !== String(req.body.password || "")) {
-        return res.json({
-            success: false,
-            message: "Contraseña incorrecta."
-        });
+        return sendError(res, 404, "Sala inexistente");
     }
 
     if (room.players.length >= 2) {
-        return res.json({
-            success: false,
-            message: "La sala está llena."
-        });
+        return sendError(res, 400, "Sala completa");
     }
 
-    room.players.push(user.id);
-    user.room = roomId;
+    if (room.private && room.password !== password) {
+        return sendError(res, 403, "Contraseña incorrecta");
+    }
+
+    room.players.push({
+        token: req.user.token,
+        name: req.user.name,
+        team: null,
+        ready: false
+    });
+
+    room.status = "waiting";
+    req.user.roomId = room.id;
 
     res.json({
         success: true,
-        room: publicRoom(room),
-        roomId
+        room: publicRoom(room)
     });
 });
 
-// EMPAREJAMIENTO PÚBLICO AUTOMÁTICO
-app.post("/quick-match", (req, res) => {
-    const user = getUser(req);
+// Partida rápida: entrar a una sala pública o crear una.
+app.post("/quick-match", requireUser, (req, res) => {
+    if (req.user.roomId) {
+        return sendError(res, 400, "Ya estás en una sala");
+    }
 
-    if (!user) {
-        return res.status(401).json({
-            success: false,
-            message: "Primero elegí un nombre de usuario."
+    let room = [...rooms.values()].find(r =>
+        !r.private &&
+        r.status === "waiting" &&
+        r.players.length === 1
+    );
+
+    if (room) {
+        room.players.push({
+            token: req.user.token,
+            name: req.user.name,
+            team: null,
+            ready: false
         });
-    }
 
-    if (roomFor(user)) {
-        return res.json({
-            success: false,
-            message: "Ya estás en una sala."
-        });
-    }
+        req.user.roomId = room.id;
 
-    let room = null;
-
-    for (const candidate of rooms.values()) {
-        if (!candidate.private &&
-            candidate.players.length === 1 &&
-            candidate.players[0] !== user.id) {
-            room = candidate;
-            break;
-        }
-    }
-
-    if (!room) {
-        const roomId = id().substring(0, 8).toUpperCase();
-
+    } else {
         room = {
-            id: roomId,
+            id: makeId(),
             name: "Partida pública",
-            private: false,
+            creator: req.user.name,
             password: null,
-            creator: user.id,
-            creatorName: user.name,
-            players: [user.id],
-            teams: {},
-            ready: {},
-            gameState: null,
+            private: false,
+            players: [{
+                token: req.user.token,
+                name: req.user.name,
+                team: null,
+                ready: false
+            }],
             status: "waiting",
-            messages: [],
+            gameState: null,
             createdAt: Date.now()
         };
 
-        rooms.set(roomId, room);
-        user.room = roomId;
-
-        return res.json({
-            success: true,
-            waiting: true,
-            room: publicRoom(room),
-            roomId
-        });
+        rooms.set(room.id, room);
+        req.user.roomId = room.id;
     }
-
-    room.players.push(user.id);
-    user.room = room.id;
 
     res.json({
         success: true,
-        waiting: false,
-        room: publicRoom(room),
-        roomId: room.id
+        room: publicRoom(room)
     });
 });
 
-// ELEGIR EQUIPO
-app.post("/select-team", (req, res) => {
-    const user = getUser(req);
-    const room = roomFor(user);
+// Seleccionar equipo.
+app.post("/select-team", requireUser, (req, res) => {
+    const room = rooms.get(req.user.roomId);
 
     if (!room) {
-        return res.json({
-            success: false,
-            message: "No estás en una sala."
-        });
+        return sendError(res, 404, "No estás en una sala");
     }
 
-    const team = cleanName(req.body.team);
+    const team = String(req.body.team || "").trim();
 
-    if (!team || team.length > 40) {
-        return res.json({
-            success: false,
-            message: "Equipo no válido."
-        });
+    if (!team) {
+        return sendError(res, 400, "Equipo inválido");
     }
 
-    room.teams[user.id] = team;
-    room.ready[user.id] = false;
+    const player = room.players.find(
+        p => p.token === req.user.token
+    );
+
+    player.team = team;
+    req.user.team = team;
 
     res.json({
         success: true,
@@ -367,29 +356,29 @@ app.post("/select-team", (req, res) => {
     });
 });
 
-// CONFIRMAR QUE ESTÁ LISTO
-app.post("/ready", (req, res) => {
-    const user = getUser(req);
-    const room = roomFor(user);
+// Marcar listo.
+app.post("/ready", requireUser, (req, res) => {
+    const room = rooms.get(req.user.roomId);
 
     if (!room) {
-        return res.json({
-            success: false,
-            message: "No estás en una sala."
-        });
+        return sendError(res, 404, "No estás en una sala");
     }
 
-    if (!room.teams[user.id]) {
-        return res.json({
-            success: false,
-            message: "Primero elegí tu equipo."
-        });
+    const player = room.players.find(
+        p => p.token === req.user.token
+    );
+
+    if (!player || !player.team) {
+        return sendError(
+            res, 400,
+            "Primero debes elegir un equipo"
+        );
     }
 
-    room.ready[user.id] = true;
+    player.ready = true;
 
     if (room.players.length === 2 &&
-        room.players.every(p => room.ready[p])) {
+        room.players.every(p => p.ready)) {
         room.status = "playing";
     }
 
@@ -399,140 +388,97 @@ app.post("/ready", (req, res) => {
     });
 });
 
-// SINCRONIZAR PARTIDO
-app.post("/game-update", (req, res) => {
-    const user = getUser(req);
-    const room = roomFor(user);
+// Consultar estado de sala.
+app.get("/room-state", requireUser, (req, res) => {
+    const room = rooms.get(req.user.roomId);
+
+    if (!room) {
+        return sendError(res, 404, "Sala inexistente");
+    }
+
+    res.json({
+        success: true,
+        room: publicRoom(room),
+        players: room.players.map(p => ({
+            name: p.name,
+            team: p.team,
+            ready: p.ready
+        })),
+        gameState: room.gameState
+    });
+});
+
+// Actualizar estado de partida.
+app.post("/game-update", requireUser, (req, res) => {
+    const room = rooms.get(req.user.roomId);
 
     if (!room || room.status !== "playing") {
-        return res.json({
-            success: false,
-            message: "El partido no está iniciado."
-        });
+        return sendError(
+            res, 400,
+            "La partida no está iniciada"
+        );
     }
 
     room.gameState = {
-        sender: user.id,
         data: req.body,
+        updatedBy: req.user.name,
         updatedAt: Date.now()
     };
 
     res.json({ success: true });
 });
 
-// CONSULTAR ESTADO DE SALA
-app.get("/room-state", (req, res) => {
-    const user = getUser(req);
-    const room = roomFor(user);
+// Salir de la sala.
+app.post("/leave-room", requireUser, (req, res) => {
+    const room = rooms.get(req.user.roomId);
 
-    if (!room) {
-        return res.json({
-            success: false,
-            message: "No estás en una sala."
-        });
+    if (room) {
+        room.players = room.players.filter(
+            p => p.token !== req.user.token
+        );
+
+        if (room.players.length === 0) {
+            rooms.delete(room.id);
+        } else {
+            room.status = "waiting";
+            room.players.forEach(p => p.ready = false);
+        }
     }
 
-    const players = room.players.map(playerId => {
-        const player = users.get(playerId);
+    req.user.roomId = null;
+    req.user.team = null;
 
-        return {
-            id: playerId,
-            name: player ? player.name : "Desconocido",
-            team: room.teams[playerId] || null,
-            ready: !!room.ready[playerId]
-        };
-    });
+    res.json({ success: true });
+});
 
+// Mantener conexión.
+app.post("/heartbeat", requireUser, (req, res) => {
     res.json({
         success: true,
-        room: publicRoom(room),
-        players,
-        status: room.status,
-        gameState: room.gameState &&
-            room.gameState.sender !== user.id
-            ? room.gameState
-            : null
+        username: req.user.name
     });
 });
 
-// SALIR DE SALA
-app.post("/leave-room", (req, res) => {
-    const user = getUser(req);
-    const room = roomFor(user);
-
-    if (!user || !room) {
-        return res.json({ success: true });
-    }
-
-    room.players = room.players.filter(p => p !== user.id);
-
-    delete room.teams[user.id];
-    delete room.ready[user.id];
-
-    user.room = null;
-
-    if (room.players.length === 0) {
-        rooms.delete(room.id);
-    } else {
-        room.status = "waiting";
-        room.gameState = null;
-    }
-
-    res.json({ success: true });
+// Errores JSON.
+app.use((req, res) => {
+    sendError(res, 404, "Ruta no encontrada");
 });
 
-// DESCONEXIÓN / LATIDO
-app.post("/heartbeat", (req, res) => {
-    const user = getUser(req);
-
-    if (!user) {
-        return res.status(401).json({
-            success: false
-        });
-    }
-
-    user.lastSeen = Date.now();
-
-    res.json({ success: true });
+app.use((err, req, res, next) => {
+    sendError(res, 500, "Error interno del servidor");
 });
 
-// LIMPIEZA DE JUGADORES DESCONECTADOS
+// Limpiar usuarios desconectados.
 setInterval(() => {
     const now = Date.now();
 
-    for (const user of users.values()) {
+    for (const user of [...users.values()]) {
         if (now - user.lastSeen > 60000) {
-            const room = roomFor(user);
-
-            if (room) {
-                room.players = room.players.filter(
-                    p => p !== user.id
-                );
-
-                delete room.teams[user.id];
-                delete room.ready[user.id];
-
-                if (room.players.length === 0) {
-                    rooms.delete(room.id);
-                } else {
-                    room.status = "waiting";
-                    room.gameState = null;
-                }
-            }
-
-            users.delete(user.id);
-
-            for (const [token, userId] of tokens.entries()) {
-                if (userId === user.id) tokens.delete(token);
-            }
+            deleteUser(user);
         }
     }
 }, 15000);
 
 app.listen(PORT, "0.0.0.0", () => {
-    console.log("================================");
-    console.log("TAPITAS FOOTBALL 3D");
-    console.log("SERVIDOR FTIFA MUNDIAL");
-    console.log("Puerto: " + PORT);
-    console.log("================================");
+    console.log("FTIFA ONLINE en puerto " + PORT);
 });
